@@ -99,15 +99,13 @@ jobs:
 
       - name: Enable ccache compiler wrapping
         run: |
-          # build.sh fixes MAKE_ARGS without a compiler launcher; inject
-          # ccache so repeat builds reuse objects. Non-fatal if the
-          # pattern ever changes: the build then simply runs uncached.
-          if grep -q 'LLVM_IAS=1' build.sh; then
-            sed -i 's|LLVM_IAS=1 \\|LLVM_IAS=1 \\\nCC="ccache clang" \\\nHOSTCC="ccache gcc" \\|' build.sh
-            grep -A2 'LLVM_IAS=1' build.sh | head -5
-          else
-            echo "::warning::build.sh pattern changed; building without ccache"
-          fi
+          # Wrapper symlinks: ccache picks the real compiler from argv0,
+          # so clang/gcc resolve through ccache without touching MAKE_ARGS
+          # (quoted CC="ccache clang" breaks build.sh word splitting).
+          mkdir -p "$HOME/ccache-bin"
+          ln -sf "$(command -v ccache)" "$HOME/ccache-bin/clang"
+          ln -sf "$(command -v ccache)" "$HOME/ccache-bin/gcc"
+          echo "$HOME/ccache-bin" >> "$GITHUB_PATH"
           ccache --zero-stats || true
 
       - name: Build c2s kernel (KernelSU Next + SUSFS + full-tools ${{ inputs.tools_variant || 'safe' }})
