@@ -1,0 +1,66 @@
+name: Build c2s kernel (Osama)
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: "Publish a GitHub Release"
+        type: boolean
+        default: false
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc
+          sudo apt clean
+      - name: Install build dependencies
+        run: |
+          sudo apt update
+          DEBIAN_FRONTEND=noninteractive sudo apt install -yq \
+            p7zip-full jq attr ccache clang ffmpeg golang \
+            libbrotli-dev libgtest-dev libprotobuf-dev libunwind-dev libpcre2-dev \
+            libzstd-dev lld protobuf-compiler webp \
+            curl xxd patchelf flex bison libarchive-tools build-essential pcre2-utils zip
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+      - name: Verify SUSFS/KSUN integration (hard gate)
+        run: |
+          test -f fs/susfs.c
+          grep -q '^CONFIG_KSU_SUSFS=y' arch/arm64/configs/exynos9830_defconfig
+          grep -m1 SUSFS_VERSION include/linux/susfs.h
+          for f in fs/namei.c fs/namespace.c fs/open.c; do grep -qi susfs "$f"; done
+      - name: Build c2s kernel with KernelSU Next + SUSFS
+        run: |
+          chmod +x build.sh
+          ./build.sh -m c2s -k y -r n
+      - name: Verify outputs
+        run: |
+          ls -lh build/out/c2s/*.zip build/out/c2s/boot.img
+          sha256sum build/out/c2s/*.zip | tee SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kernel-c2s
+          path: |
+            build/out/c2s/*.zip
+            SHA256SUMS.txt
+      - name: Publish release
+        if: inputs.release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: c2s-${{ github.run_number }}-${{ github.sha }}
+          name: c2s kernel build ${{ github.run_number }}
+          files: |
+            build/out/c2s/*.zip
+            SHA256SUMS.txt
+          body: |
+            Experimental c2s kernel (Exynos 990) with KernelSU Next + SUSFS.
+            Back up boot/dtbo before flashing. Test: boot, decryption,
+            root grant, BRENE SUSFS status Normal.
