@@ -110,9 +110,7 @@ jobs:
           fi
           ccache --zero-stats || true
 
-      - name: Build c2s kernel (KernelSU Next + SUSFS)
-        run: |
-      - name: Apply full-tools config fragment (${{ inputs.tools_variant || 'safe' }})
+      - name: Build c2s kernel (KernelSU Next + SUSFS + full-tools ${{ inputs.tools_variant || 'safe' }})
         run: |
           cp config/full-tools-safe.config arch/arm64/configs/full-tools.config
           if [ "${{ inputs.tools_variant }}" = "max" ]; then
