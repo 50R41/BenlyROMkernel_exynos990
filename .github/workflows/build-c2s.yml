@@ -125,6 +125,14 @@ jobs:
       - name: Verify outputs (hard gate)
         run: |
           ls -lh "build/out/$MODEL/"
+          # Anti-brick config gate: every critical symbol must SURVIVE
+          # olddefconfig in the final .config, or the release is blocked.
+          for sym in CONFIG_KSU=y CONFIG_KSU_SUSFS=y CONFIG_KSU_SUSFS_SUS_MOUNT=y CONFIG_KSU_SUSFS_TRY_UMOUNT=y CONFIG_SECURITY_SELINUX_ALWAYS_ENFORCE=y CONFIG_EROFS_FS=y CONFIG_F2FS_FS=y; do
+            grep -q "^$sym" out/.config || { echo "::error::Missing $sym in final .config — release blocked"; exit 1; }
+            echo "OK $sym"
+          done
+          grep -q '^# CONFIG_KSU_SUSFS_ENABLE_LOG is not set' out/.config || { echo "::error::SUSFS log still on — release blocked"; exit 1; }
+          cp out/.config "build/out/$MODEL/final.config"
           python3 scripts/verify_outputs.py "build/out/$MODEL"
           cd "build/out/$MODEL"
           sha256sum *.zip boot.img dtbo.img | tee SHA256SUMS.txt
