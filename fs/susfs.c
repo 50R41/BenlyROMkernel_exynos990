@@ -25,9 +25,27 @@
 #include "fuse/fuse_i.h"
 #include "mount.h"
 
-extern bool susfs_is_current_ksu_domain(void);
 extern void setup_selinux(const char *domain, struct cred *cred);
 extern struct cred *ksu_cred;
+
+/*
+ * Provided by KernelSU-Next (drivers/kernelsu -> KernelSU-Next/kernel,
+ * selinux/selinux.c): true iff current_cred()'s SELinux SID matches
+ * the cached SID for "u:r:ksu:s0" (string-context fallback before the
+ * SID cache is populated). Upstream SUSFS adds the wrapper below in
+ * its KernelSU-side patch (10_enable_susfs_for_ksu.patch), which was
+ * never applied to the pinned KernelSU-Next submodule in this tree,
+ * leaving susfs_is_current_ksu_domain() undefined at link time.
+ * Defining it here, in tree-owned fs/susfs.c, keeps the submodule
+ * untouched. fs/susfs.o is only built under CONFIG_KSU_SUSFS, which
+ * depends on CONFIG_KSU, so is_ksu_domain() is always linked in.
+ */
+extern bool is_ksu_domain(void);
+
+bool susfs_is_current_ksu_domain(void)
+{
+	return is_ksu_domain();
+}
 
 #ifdef CONFIG_KSU_SUSFS_ENABLE_LOG
 DEFINE_STATIC_KEY_TRUE(susfs_is_log_enabled);
