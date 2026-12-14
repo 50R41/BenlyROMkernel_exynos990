@@ -7,6 +7,7 @@
 #include <linux/namei.h>
 #include <linux/list.h>
 #include <linux/init_task.h>
+#include <linux/init.h>
 #include <linux/mutex.h>
 #include <linux/seqlock.h>
 #include <linux/stat.h>
@@ -42,8 +43,23 @@ extern struct cred *ksu_cred;
  */
 extern bool is_ksu_domain(void);
 
+/*
+ * Bootloop guard (2026-12-15): until susfs_late_init() below has run,
+ * report "not ksu domain" unconditionally. Before that point the
+ * KernelSU SID cache may not be populated yet, so is_ksu_domain()
+ * falls back to a string-context lookup (__security_secid_to_secctx)
+ * that allocates memory. This wrapper is called from mount hooks in
+ * fs/namespace.c under vfsmount locks during early boot mounts;
+ * allocating/sleeping there risks deadlock before userspace starts.
+ * Returning false keeps every SUSFS mount hook inert until init is
+ * complete, which is also the pre-SUSFS behaviour that booted fine.
+ */
+static bool susfs_initialized;
+
 bool susfs_is_current_ksu_domain(void)
 {
+	if (!susfs_initialized)
+		return false;
 	return is_ksu_domain();
 }
 
@@ -1501,7 +1517,7 @@ static void susfs_run_extra_works(struct work_struct *work) {
 }
 
 /* susfs_init */
-void susfs_init(void) {\
+void susfs_init(void) {
 	SUSFS_LOGI("Initializing susfs_extra_works\n");
 	INIT_WORK(&susfs_extra_works, susfs_run_extra_works);
 	SUSFS_LOGI("susfs is initialized! version: " SUSFS_VERSION " \n");
@@ -1510,3 +1526,32 @@ void susfs_init(void) {\
 /* No module exit is needed becuase it should never be a loadable kernel module */
 //void __init susfs_exit(void)
 
+/*
+ * In-tree SUSFS initialization (bootloop fix, 2026-12-15).
+ *
+ * Upstream SUSFS calls susfs_init() and susfs_start_sdcard_monitor_fn()
+ * from KernelSU-side init via 10_enable_susfs_for_ksu.patch. That patch
+ * was never applied to the pinned KernelSU-Next submodule in this tree,
+ * so neither function had any caller: susfs_extra_works was never
+ * INIT_WORK()ed (yet KSUN can schedule it from ksu_handle_setresuid)
+ * and the sdcard monitor never ran, leaving
+ * susfs_is_sdcard_android_data_not_decrypted enabled forever and the
+ * fake mount-ID hooks in fs/namespace.c permanently active during
+ * ksud/Hybrid Mount module mounts before /data decryption.
+ *
+ * late_initcall runs before the init process starts, so extra_works is
+ * initialized before any userspace-triggered schedule, and the monitor
+ * thread is up before ksud mounts anything. The guard flag is set
+ * before starting the monitor because the monitor thread itself checks
+ * susfs_is_current_ksu_domain() after setup_selinux().
+ */
+#ifdef CONFIG_KSU_SUSFS
+static int __init susfs_late_init(void)
+{
+	susfs_init();
+	susfs_initialized = true;
+	susfs_start_sdcard_monitor_fn();
+	return 0;
+}
+late_initcall(susfs_late_init);
+#endif /* CONFIG_KSU_SUSFS */
