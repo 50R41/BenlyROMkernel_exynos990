@@ -25,11 +25,20 @@ on:
         options: [safe, max]
         default: safe
   push:
+    branches: [bpf111]
     tags:
       - "v*"
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "README*"
+  schedule:
+    # Weekly health check: rebuild to catch upstream/toolchain breakage.
+    - cron: "17 3 * * 1"
 
 permissions:
   contents: write
+  issues: write
 
 concurrency:
   group: build-c2s-${{ github.ref }}
@@ -84,6 +93,11 @@ jobs:
           restore-keys: |
             ccache-c2s-
 
+      - name: Auto-fix known issues (idempotent)
+        run: |
+          chmod +x scripts/ci_autofix.sh
+          bash scripts/ci_autofix.sh 2>&1 | tee autofix.log
+
       - name: Verify SUSFS + KernelSU Next integration (hard gate)
         run: |
           set -e
@@ -119,15 +133,27 @@ jobs:
           grep -q '^# CONFIG_KSU_SUSFS_ENABLE_LOG is not set' arch/arm64/configs/full-tools.config
 
           chmod +x build.sh
-          ./build.sh -m "$MODEL" -k y -r n
+          set +e
+          ./build.sh -m "$MODEL" -k y -r n 2>&1 | tee build.log
+          RC=${PIPESTATUS[0]}
+          if [ "$RC" -ne 0 ]; then
+            if grep -qE 'error:|Error [0-9]|undefined reference' build.log; then
+              echo "::error::Compile error — not retrying (deterministic failure)"
+              exit "$RC"
+            fi
+            echo "::warning::Transient-looking failure (rc=$RC) — retrying once"
+            ./build.sh -m "$MODEL" -k y -r n 2>&1 | tee -a build.log
+            RC=${PIPESTATUS[0]}
+          fi
           ccache --show-stats || true
+          exit "$RC"
 
       - name: Verify outputs (hard gate)
         run: |
           ls -lh "build/out/$MODEL/"
           # Anti-brick config gate: every critical symbol must SURVIVE
           # olddefconfig in the final .config, or the release is blocked.
-          for sym in CONFIG_KSU=y CONFIG_KSU_SUSFS=y CONFIG_KSU_SUSFS_SUS_MOUNT=y CONFIG_KSU_SUSFS_TRY_UMOUNT=y CONFIG_SECURITY_SELINUX_ALWAYS_ENFORCE=y CONFIG_EROFS_FS=y CONFIG_F2FS_FS=y; do
+          for sym in CONFIG_KSU=y CONFIG_KSU_SUSFS=y CONFIG_KSU_SUSFS_SUS_PATH=y CONFIG_KSU_SUSFS_SUS_MOUNT=y CONFIG_KSU_SUSFS_SUS_KSTAT=y CONFIG_KSU_SUSFS_TRY_UMOUNT=y CONFIG_KSU_SUSFS_SPOOF_UNAME=y CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y CONFIG_KSU_SUSFS_OPEN_REDIRECT=y CONFIG_KSU_SUSFS_SUS_MAP=y CONFIG_SECURITY_SELINUX_ALWAYS_ENFORCE=y CONFIG_EROFS_FS=y CONFIG_F2FS_FS=y; do
             grep -q "^$sym" out/.config || { echo "::error::Missing $sym in final .config — release blocked"; exit 1; }
             echo "OK $sym"
           done
@@ -161,12 +187,15 @@ jobs:
           if-no-files-found: error
 
       - name: Publish GitHub Release (bilingual notes)
-        if: inputs.release || startsWith(github.ref, 'refs/tags/v')
+        # CD: every green push/schedule build publishes a prerelease;
+        # manual dispatch publishes per input; v* tag = full release.
+        # This step only runs if the anti-brick gate above passed.
+        if: success() && (github.event_name != 'workflow_dispatch' || inputs.release || startsWith(github.ref, 'refs/tags/v'))
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || steps.meta.outputs.tag }}
           name: c2s kernel ${{ steps.meta.outputs.localversion }} (${{ steps.meta.outputs.date }})
-          prerelease: ${{ inputs.prerelease || false }}
+          prerelease: ${{ startsWith(github.ref, 'refs/tags/v') && false || (github.event_name == 'workflow_dispatch' && inputs.prerelease || true) }}
           files: |
             build/out/${{ env.MODEL }}/*.zip
             build/out/${{ env.MODEL }}/SHA256SUMS.txt
@@ -189,3 +218,46 @@ jobs:
             **قبل التفليش:** اعمل باك أب Boot + DTBO من الريكفري وانسخه بره الجهاز، واتحقق من بصمة SHA256.
             **بعد التفليش اتحقق:** الإقلاع للانشر، فك تشفير /data في الريكفري، الروت شغال، BRENE بيقرأ SUSFS **Normal**.
             **الرجوع:** استرجع باك أب boot/dtbo من الريكفري أو Odin، وما تمسحش البيانات أولًا.
+
+      - name: Upload failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-failure-${{ github.run_number }}
+          path: |
+            build.log
+            autofix.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Open/update failure issue
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ERRORS=$(grep -E 'error:|::error::' build.log autofix.log 2>/dev/null | head -20 || echo "no error lines captured")
+          TITLE="[CI] c2s kernel build failed (${{ github.ref_name }} @ ${GITHUB_SHA::7})"
+          BODY=$(printf 'Build run: %s\nCommit: %s\nEvent: %s\n\nError lines:\n```\n%s\n```\n\nFull log tail is in the build-failure artifact of this run.' \
+            "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            "$GITHUB_SHA" "${{ github.event_name }}" "$ERRORS")
+          EXISTING=$(gh issue list --search "c2s kernel build failed in:title" --state open --json number --jq '.[0].number' || true)
+          if [ -n "$EXISTING" ]; then
+            gh issue comment "$EXISTING" --body "$BODY"
+          else
+            gh issue create --title "$TITLE" --body "$BODY"
+          fi
+
+      - name: Job summary (Arabic + English)
+        if: always()
+        run: |
+          {
+            echo "## c2s kernel CI/CD — ${{ job.status }}"
+            echo ""
+            echo "- Commit: \`$GITHUB_SHA\` | Event: ${{ github.event_name }} | Variant: ${{ inputs.tools_variant || 'safe' }}"
+            echo "- Gate: SUSFS/KSUN integration + anti-brick config gate (release blocked on any missing symbol)"
+            echo ""
+            echo "## ملخص البناء — ${{ job.status }}"
+            echo ""
+            echo "- أي نسخة بتتنشر عدّت بوابة الفحص: SUSFS مفعّل فعليًا وSELinux Enforcing"
+            echo "- قبل التفليش: باك أب boot/dtbo بره الجهاز، وبعد التفليش شغّل سكربت الفحص واتأكد إن BRENE بيقرأ SUSFS Normal"
+          } >> "$GITHUB_STEP_SUMMARY"
