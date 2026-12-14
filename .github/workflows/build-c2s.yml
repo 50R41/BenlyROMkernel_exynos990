@@ -153,11 +153,16 @@ jobs:
           ls -lh "build/out/$MODEL/"
           # Anti-brick config gate: every critical symbol must SURVIVE
           # olddefconfig in the final .config, or the release is blocked.
-          for sym in CONFIG_KSU=y CONFIG_KSU_SUSFS=y CONFIG_KSU_SUSFS_SUS_PATH=y CONFIG_KSU_SUSFS_SUS_MOUNT=y CONFIG_KSU_SUSFS_SUS_KSTAT=y CONFIG_KSU_SUSFS_TRY_UMOUNT=y CONFIG_KSU_SUSFS_SPOOF_UNAME=y CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y CONFIG_KSU_SUSFS_OPEN_REDIRECT=y CONFIG_KSU_SUSFS_SUS_MAP=y CONFIG_SECURITY_SELINUX_ALWAYS_ENFORCE=y CONFIG_EROFS_FS=y CONFIG_F2FS_FS=y; do
+          for sym in CONFIG_KSU=y CONFIG_KSU_SUSFS=y CONFIG_KSU_SUSFS_SUS_PATH=y CONFIG_KSU_SUSFS_SUS_KSTAT=y CONFIG_KSU_SUSFS_SPOOF_UNAME=y CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y CONFIG_KSU_SUSFS_OPEN_REDIRECT=y CONFIG_KSU_SUSFS_SUS_MAP=y CONFIG_SECURITY_SELINUX_ALWAYS_ENFORCE=y CONFIG_EROFS_FS=y CONFIG_F2FS_FS=y; do
             grep -q "^$sym" out/.config || { echo "::error::Missing $sym in final .config — release blocked"; exit 1; }
             echo "OK $sym"
           done
           grep -q '^# CONFIG_KSU_SUSFS_ENABLE_LOG is not set' out/.config || { echo "::error::SUSFS log still on — release blocked"; exit 1; }
+          # BISECT build A (bootloop 2026-12-15): SUS_MOUNT and TRY_UMOUNT
+          # must be OFF in final .config, proving the bisect actually applied.
+          # Remove these two checks when re-enabling them one at a time.
+          grep -q '^# CONFIG_KSU_SUSFS_SUS_MOUNT is not set' out/.config || { echo "::error::SUS_MOUNT not off for bisect build A — release blocked"; exit 1; }
+          grep -q '^# CONFIG_KSU_SUSFS_TRY_UMOUNT is not set' out/.config || { echo "::error::TRY_UMOUNT not off for bisect build A — release blocked"; exit 1; }
           cp out/.config "build/out/$MODEL/final.config"
           python3 scripts/verify_outputs.py "build/out/$MODEL"
           cd "build/out/$MODEL"
