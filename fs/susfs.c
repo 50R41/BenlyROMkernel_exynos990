@@ -1459,19 +1459,39 @@ static int add_mark_on_inode(struct inode *inode, u32 mask,
 
 static int susfs_sdcard_monitor_fn(void *data)
 {
-	struct cred *cred = prepare_creds();
 	int ret = 0;
+	int tries;
 
-	if (!cred) {
-		SUSFS_LOGE("failed to prepare creds!\n");
-		return -ENOMEM;
+	/*
+	 * Retry loop (2026-12-15, SUS_MOUNT analysis): this thread is
+	 * started from late_initcall, i.e. BEFORE init loads the SELinux
+	 * policy and BEFORE /data is mounted/decrypted. The original
+	 * one-shot version therefore failed setup_selinux()/domain check
+	 * or kern_path("/data/media/0") and exited, leaving
+	 * susfs_is_sdcard_android_data_not_decrypted enabled forever --
+	 * exactly the state that made the namespace hooks assign fake
+	 * mnt_ids to every ksu-domain mount for the whole boot.
+	 * Retry with fresh creds until policy + /data are ready.
+	 * Fail-open after ~20 minutes: disable the static key so the
+	 * mount hooks go inert instead of staying armed forever.
+	 */
+	for (tries = 0; tries < 600; tries++) {
+		struct cred *cred = prepare_creds();
+
+		if (!cred) {
+			msleep(2000);
+			continue;
+		}
+		setup_selinux("u:r:ksu:s0", cred);
+		commit_creds(cred);
+		if (susfs_is_current_ksu_domain())
+			break;
+		msleep(2000);
 	}
-
-	setup_selinux("u:r:ksu:s0", cred);
-	commit_creds(cred);
-
-	if (!susfs_is_current_ksu_domain()) {
-		SUSFS_LOGE("domain is not ksu, exiting the thread\n");
+	if (tries >= 600) {
+		SUSFS_LOGE("ksu domain never became ready, fail-open\n");
+		if (static_key_enabled(&susfs_is_sdcard_android_data_not_decrypted))
+			static_branch_disable(&susfs_is_sdcard_android_data_not_decrypted);
 		return -EINVAL;
 	}
 
@@ -1489,7 +1509,19 @@ static int susfs_sdcard_monitor_fn(void *data)
 		return PTR_ERR(g);
 	}
 
-	ret = watch_one_dir(&g_watch);
+	/* /data may still be encrypted/unmounted: retry until watchable. */
+	for (tries = 0; tries < 600; tries++) {
+		ret = watch_one_dir(&g_watch);
+		if (!ret)
+			break;
+		msleep(2000);
+	}
+	if (ret) {
+		SUSFS_LOGE("sdcard watch never became ready, fail-open\n");
+		if (static_key_enabled(&susfs_is_sdcard_android_data_not_decrypted))
+			static_branch_disable(&susfs_is_sdcard_android_data_not_decrypted);
+		return ret;
+	}
 
 	SUSFS_LOGI("ret: %d\n", ret);
 
