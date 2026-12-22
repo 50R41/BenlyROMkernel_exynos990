@@ -1,0 +1,45 @@
+name: Build c1slte SUSFS
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev libarchive-tools zip cpio python3
+
+      - name: Build
+        run: |
+          set -o pipefail
+          bash ./build.sh -m c1slte -k y -r n 2>&1 | tee build.log
+
+      - name: Verify SUSFS
+        run: |
+          IMG=$(find . -type f -path '*arch/arm64/boot/Image' | head -n 1)
+          test -n "$IMG" || { echo "Image tidak ditemukan"; exit 1; }
+          grep -a -qi susfs "$IMG" || { echo "SUSFS TIDAK masuk, jangan flash"; exit 1; }
+          echo "SUSFS ada di kernel"
+
+      - name: Upload zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-c1slte
+          path: build/out/c1slte/*.zip
+          if-no-files-found: error
+
+      - name: Upload log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
